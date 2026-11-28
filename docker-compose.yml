@@ -1,0 +1,17 @@
+services:
+  early-stop:
+    build: .
+    image: training-early-stop:latest
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      DATA_DIR: /data
+      PATIENCE: "${PATIENCE:-3}"
+      MAX_PENDING: "${MAX_PENDING:-4}"
+      MAX_WEIGHT_BYTES: "${MAX_WEIGHT_BYTES:-0}"
+    volumes:
+      - early-stop-data:/data
+    restart: unless-stopped
+
+volumes:
+  early-stop-data:
