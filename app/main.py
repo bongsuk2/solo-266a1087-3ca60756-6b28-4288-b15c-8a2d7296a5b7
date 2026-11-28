@@ -13,6 +13,7 @@ One service instance tracks one training job:
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import Iterator
@@ -35,6 +36,7 @@ CHUNK_SIZE = 1024 * 1024
 ROUND_KEYS = ("round", "round_number", "epoch", "step", "index")
 LOSS_KEYS = ("loss", "value", "val_loss", "validation_loss")
 FILE_FIELDS = ("file", "weight", "weights", "checkpoint", "model")
+BASE_ROUND_KEYS = ("base_round", "base", "base_round_number", "reference_round")
 
 
 class LossReport(BaseModel):
@@ -45,6 +47,17 @@ class LossReport(BaseModel):
     round: int = Field(..., ge=1, description="Round the weight belongs to.")
     loss: float = Field(
         ..., allow_inf_nan=False, description="Validation loss for that round."
+    )
+
+
+class PatchSessionRequest(BaseModel):
+    """Parameters for opening a differential patch session."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    round: int = Field(..., ge=1, description="New round the rebuild becomes.")
+    base_round: int = Field(
+        ..., ge=1, description="Still-downloadable round used as the base weight."
     )
 
 
@@ -175,6 +188,156 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if form is not None:
                 await form.close()
 
+    # ------------------------------------------------------- differential API
+
+    @app.post("/patches", status_code=201, tags=["trainer"])
+    async def create_patch(request: Request) -> dict[str, Any]:
+        """Open a differential rebuild session.
+
+        The trainer names the new round and a base round whose weight is still
+        downloadable.  Admission (stop state, round order, pending limit) is
+        checked immediately, but no round row or pending slot is consumed
+        until the rebuilt weight is registered.  The base weight file is
+        snapshotted now, so judging and discarding the base round later does
+        not invalidate this session.
+        """
+        payload = await _object_payload(
+            request,
+            required=("round", "base_round"),
+            aliases={"round": ROUND_KEYS, "base_round": BASE_ROUND_KEYS},
+        )
+        try:
+            parsed = PatchSessionRequest.model_validate(payload)
+        except ValidationError as exc:
+            raise EarlyStopError(
+                422,
+                "invalid_patch_request",
+                "a patch session needs integer round and base_round values",
+                details=_safe_errors(exc),
+            ) from exc
+        return await run_in_threadpool(
+            store.create_patch_session,
+            round_number=parsed.round,
+            base_round=parsed.base_round,
+        )
+
+    @app.get("/patches/{session_id}", tags=["trainer"])
+    def patch_status(session_id: str) -> dict[str, Any]:
+        """Inspect how many parts/segments a patch session has received."""
+        return store.patch_session_info(session_id)
+
+    @app.post("/patches/{session_id}/parts", tags=["trainer"])
+    async def upload_patch_part(session_id: str, request: Request) -> dict[str, Any]:
+        """Append one chunk of replacement bytes to a patch session.
+
+        Multipart form fields:
+
+        * ``segments`` – JSON list of ``{"offset": int, "length": int}``
+          regions with strictly increasing, non-overlapping offsets inside this
+          part; parts may arrive in any order but regions across parts must
+          never overlap and must stay inside the base weight;
+        * ``file`` – the replacement bytes concatenated in segment order, with
+          exactly the declared total length.
+
+        Each request is spooled to its own temporary file that never exceeds
+        one full base weight in size.
+        """
+        if not request.headers.get("content-type", "").startswith(
+            "multipart/form-data"
+        ):
+            raise EarlyStopError(
+                422,
+                "file_required",
+                "upload patch parts as multipart/form-data with segments and "
+                "a file field",
+            )
+        form = await request.form()
+        try:
+            raw_segments = form.get("segments")
+            if raw_segments is None or isinstance(raw_segments, UploadFile):
+                raise EarlyStopError(
+                    422,
+                    "invalid_patch",
+                    "a parts request needs a segments JSON form field",
+                )
+            try:
+                segments = json.loads(raw_segments)
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise EarlyStopError(
+                    422,
+                    "invalid_patch",
+                    "segments must be a JSON list of "
+                    '{"offset": int, "length": int} objects',
+                ) from exc
+            upload = _pick_upload(form)
+            if upload is None:
+                raise EarlyStopError(
+                    422,
+                    "file_required",
+                    "the multipart form must contain a replacement file",
+                )
+            upload.file.seek(0)
+            return await run_in_threadpool(
+                store.append_patch_part,
+                session_id,
+                segments=segments,
+                payload=upload.file,
+            )
+        finally:
+            await form.close()
+
+    @app.post("/patches/{session_id}/commit", status_code=201, tags=["trainer"])
+    async def commit_patch(session_id: str, request: Request) -> dict[str, Any]:
+        """Rebuild the weight and register it as the new round.
+
+        The rebuild streams the selected base weight plus every uploaded part.
+        Registration still has to pass the original round-order, early-stop,
+        pending-limit and file-size checks; failure of any kind removes the
+        session's temporary files without consuming a round or pending slot.
+        """
+        original_filename: str | None = None
+        content_type: str | None = None
+        content_type_header = request.headers.get("content-type", "")
+        if content_type_header.startswith("multipart/form-data"):
+            form = await request.form()
+            try:
+                value = form.get("filename")
+                if value is not None and not isinstance(value, UploadFile):
+                    original_filename = str(value)
+                upload = _pick_upload(form)
+                if upload is not None:
+                    original_filename = original_filename or upload.filename
+                    content_type = upload.content_type
+            finally:
+                await form.close()
+        elif "json" in content_type_header:
+            try:
+                raw = await request.json()
+            except Exception as exc:
+                raise EarlyStopError(
+                    422, "invalid_request", "request body is not valid JSON"
+                ) from exc
+            if not isinstance(raw, dict):
+                raise EarlyStopError(
+                    422, "invalid_request", "JSON body must be an object"
+                )
+            if raw.get("filename") is not None:
+                original_filename = str(raw["filename"])
+            if raw.get("content_type") is not None:
+                content_type = str(raw["content_type"])
+
+        return await run_in_threadpool(
+            store.commit_patch,
+            session_id,
+            original_filename=original_filename,
+            content_type=content_type,
+        )
+
+    @app.delete("/patches/{session_id}", tags=["trainer"])
+    def abort_patch(session_id: str) -> dict[str, Any]:
+        """Abandon a patch session and delete its temporary files."""
+        return store.abort_patch(session_id)
+
     @app.get("/stop", tags=["trainer"])
     def stop_info() -> dict[str, Any]:
         """Stop state, the round that triggered it, and best weight info."""
@@ -230,6 +393,44 @@ def _pick(source: Any, keys: tuple[str, ...]) -> tuple[bool, Any]:
         if key in source:
             return True, source[key]
     return False, None
+
+
+async def _object_payload(
+    request: Request,
+    *,
+    required: tuple[str, ...],
+    aliases: dict[str, tuple[str, ...]],
+) -> dict[str, Any]:
+    """Collect an object's fields from JSON, form data, or query parameters."""
+    body_values: dict[str, Any] = {}
+    content_type = request.headers.get("content-type", "")
+    if "json" in content_type:
+        try:
+            raw = await request.json()
+        except Exception as exc:
+            raise EarlyStopError(
+                422, "invalid_request", "request body is not valid JSON"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise EarlyStopError(422, "invalid_request", "JSON body must be an object")
+        body_values = raw
+    elif "form" in content_type:
+        form = await request.form()
+        body_values = {
+            key: value
+            for key, value in form.items()
+            if not isinstance(value, UploadFile)
+        }
+        await form.close()
+
+    values: dict[str, Any] = {}
+    for key in required:
+        found, value = _pick(body_values, aliases.get(key, (key,)))
+        if not found:
+            found, value = _pick(request.query_params, aliases.get(key, (key,)))
+        if found:
+            values[key] = value
+    return values
 
 
 async def _loss_payload(request: Request) -> LossReport:

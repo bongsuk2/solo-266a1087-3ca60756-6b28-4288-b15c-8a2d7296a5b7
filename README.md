@@ -100,6 +100,57 @@ Returns `201` with the same body as `/status` plus `accepted` and `round`.
 Errors: `409 round_already_submitted`, `409 out_of_order`,
 `429 pending_limit_reached`, `409 stopped`, `413 weight_too_large`.
 
+#### Differential (byte-patch) submissions
+
+When a new weight differs from a retained one only in a few byte ranges, the
+trainer can upload just those ranges instead of a full file. A patch rebuild is
+a short, three-step session; sessions live only in memory and their temporary
+files stay under one full weight in size:
+
+1. **`POST /patches`** – open a session with JSON
+   `{"round": N, "base_round": B}` (form fields and query parameters work too).
+   `N` is the new round to register and `B` is a round whose weight is still
+   downloadable. The base weight file is snapshotted immediately, so judging
+   and discarding round `B` later does not break the rebuild. Admission (stop
+   state, round order, pending limit) is checked here, but no round row or
+   pending slot is consumed until the rebuild is registered. Returns a
+   `session_id`, the `base_size`, and `max_part_bytes`.
+2. **`POST /patches/{session_id}/parts`** – append one chunk as multipart
+   form data:
+   * `segments`: a JSON list of `{"offset": int, "length": int}` regions.
+     Offsets inside one part must be strictly increasing and non-overlapping;
+     parts may arrive in any order but their regions must never overlap, and
+     no region may reach past `base_size`.
+   * `file`: the replacement bytes concatenated in segment order, exactly the
+     declared total length. Each request spools to its own temporary file that
+     never exceeds one full base weight; the accumulated parts are bounded by
+     one base weight as well.
+3. **`POST /patches/{session_id}/commit`** – stream the base weight with every
+   replacement spliced in, then register the result. Registration re-runs the
+   original round-order, early-stop, pending-limit and file-size checks. On
+   success the independently stored, full rebuilt weight is downloadable
+   through the normal `GET /weights/{round}` rules and survives restarts.
+
+Supporting calls: **`GET /patches/{session_id}`** reports progress, and
+**`DELETE /patches/{session_id}`** aborts a session. An invalid patch, a failed
+rebuild, or a rejected registration deletes every temporary file of the
+session without consuming a round or a pending slot; service restarts reap any
+session directory left behind. Loss reports continue to be processed normally
+while patches are uploaded and rebuilt.
+
+Patch errors: `404 patch_session_not_found`, `404 base_round_not_found`,
+`404 base_weight_unavailable`, `422 invalid_patch`,
+`409 patch_session_closed`, `413 patch_too_large`, plus the usual admission and
+size errors from the commit step.
+
+The CLI drives the whole flow and computes the changed ranges locally:
+
+```bash
+python -m app.client patch --round 3 --base-round 2 epoch-3.pt
+# split large patches into bounded parts:
+python -m app.client patch --round 3 --base-round 2 --max-part-bytes 1048576 epoch-3.pt
+```
+
 **`GET /stop`** – stop state and the round that triggered it:
 
 ```json
@@ -168,7 +219,12 @@ Set `--base-url` or `EARLY_STOP_URL` to point it elsewhere.
   stopping the job cannot be split by a crash.
 * On startup the database is the source of truth: rounds after the stop point
   and weights that lost to the best are removed, along with any weight file the
-  database does not reference and any leftover temporary upload.
+  database does not reference, any leftover temporary upload, and every
+  in-memory patch session's temporary directory.
+* Patch sessions keep an open descriptor on the selected base weight, so a
+  judgment that discards that round mid-session cannot truncate a rebuild, and
+  the rebuild itself runs without the global lock so loss reports are never
+  blocked.
 * Downloads open the file under the store lock and then stream from the open
   handle, so a judgment that discards a file mid-download cannot truncate the
   response.
